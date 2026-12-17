@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lecture attendance kiosk</title>
+<style>
+:root{--bg:#eef2f6;--card:#fff;--ink:#14263f;--go:#0b6e4f;--bad:#a3262c;--line:#c5cfdb}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1b2d;--card:#182841;--ink:#e8eef6;--go:#3fc095;--bad:#ff8e92;--line:#34486a;color-scheme:dark}}
+body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+section{background:var(--card);border-radius:10px;padding:16px;margin:12px 0}
+h1{font-size:1.5rem;margin:0}h2{font-size:1.1rem;margin:0 0 8px}
+video{width:100%;border-radius:10px;background:#000;transform:scaleX(-1)}
+input,button{font:inherit;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);margin:4px 4px 4px 0}
+button{cursor:pointer;border-color:var(--ink);font-weight:600}button:disabled{opacity:.4}
+#msg{font-size:1.2rem;font-weight:600;min-height:3em}.ok{color:var(--go)}.no{color:var(--bad)}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid var(--line)}
+</style>
+</head>
+<body>
+<h1>Lecture attendance</h1>
+<video id="video" autoplay muted playsinline></video>
+<p id="msg" role="status">Loading face recognition…</p>
+
+<section>
+<h2>Check in</h2>
+<input id="course" placeholder="Course code">
+<input id="index" placeholder="Index number" autocomplete="off">
+<button id="checkin" disabled>Check in</button>
+</section>
+
+<section>
+<h2>Lecturer tools</h2>
+<label><input type="checkbox" id="consent"> The student agrees to have their face data stored on this device</label><br>
+<button id="register" disabled>Register student</button>
+<button id="manual">Mark present manually</button>
+<p>Both use the index number typed above.</p>
+</section>
+
+<section>
+<h2>Today’s attendance</h2>
+<div class="scroll"><table><thead><tr><th>Index number</th><th>Course</th><th>Time</th><th>Method</th></tr></thead><tbody id="rows"></tbody></table></div>
+<button id="export">Export all records</button>
+<button id="wipe">Delete all data</button>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const load=k=>JSON.parse(localStorage.getItem(k)||'null');
+const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+const students=load('students')||{}, records=load('records')||[];
+const say=(text,cls='')=>{$('msg').textContent=text;$('msg').className=cls};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const today=()=>new Date().toLocaleDateString('en-CA');
+const idx=()=>$('index').value.trim().toUpperCase();
+const course=()=>$('course').value.trim().toUpperCase();
+const busy=b=>['checkin','register','manual'].forEach(i=>$(i).disabled=b);
+
+async function start(){
+  try{
+    const url='https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+    await Promise.all([faceapi.nets.tinyFaceDetector,faceapi.nets.faceLandmark68Net,faceapi.nets.faceRecognitionNet].map(n=>n.loadFromUri(url)));
+    $('video').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}});
+    busy(false);say('Ready.');
+  }catch(e){say('Could not start. Check your internet and allow camera access, then reload. ('+e.message+')','no')}
+}
+
+async function scan(){
+  const found=await faceapi.detectAllFaces($('video'),new faceapi.TinyFaceDetectorOptions()).withFaceLandmarks().withFaceDescriptors();
+  return found.length===1?found[0]:null;
+}
+// Where the nose sits between the jaw edges: about 0.5 when facing forward
+function turn(face){
+  const p=face.landmarks.positions;
+  return (p[30].x-p[0].x)/(p[16].x-p[0].x);
+}
+async function waitFor(test){
+  const end=Date.now()+10000;
+  while(Date.now()<end){
+    const f=await scan();
+    if(f&&test(f))return f;
+    await sleep(150);
+  }
+  return null;
+}
+const straight=f=>Math.abs(turn(f)-.5)<.08;
+const matches=(f,id)=>faceapi.euclideanDistance(f.descriptor,students[id])<.5;
+
+function mark(id,method){
+  if(records.some(r=>r.id===id&&r.course===course()&&r.date===today()))return say(id+' is already marked present.','ok');
+  records.push({id,course:course(),date:today(),time:new Date().toLocaleTimeString(),method});
+  save('records',records);render();say(id+' marked present.','ok');
+}
+
+$('register').onclick=async()=>{
+  const id=idx();
+  if(!id)return say('Type an index number first.','no');
+  if(!$('consent').checked)return say('Tick the consent box first.','no');
+  if(students[id]&&!confirm(id+' is already registered. Replace the face?'))return;
+  busy(true);say('Look straight at the camera. Only one face in view.');
+  const f=await waitFor(straight);
+  if(f){students[id]=Array.from(f.descriptor);save('students',students);say(id+' registered.','ok');$('consent').checked=false}
+  else say('No clear face found. Improve the lighting and try again.','no');
+  busy(false);
+};
+
+$('checkin').onclick=async()=>{
+  const id=idx();
+  if(!course()||!id)return say('Enter the course code and index number.','no');
+  if(!students[id])return say('This index number is not registered.','no');
+  busy(true);say('Look straight at the camera.');
+  if(!await waitFor(f=>straight(f)&&matches(f,id)))say('Face does not match. Try again or see the lecturer.','no');
+  else{
+    say('Now turn your head slightly to one side.');
+    if(await waitFor(f=>Math.abs(turn(f)-.5)>.15&&faceapi.euclideanDistance(f.descriptor,students[id])<.6))mark(id,'Face');
+    else say('Head turn not detected. Try again.','no');
+  }
+  busy(false);
+};
+
+$('manual').onclick=()=>{
+  if(!course()||!idx())return say('Enter the course code and index number.','no');
+  if(confirm('Mark '+idx()+' present without a face check?'))mark(idx(),'Manual');
+};
+
+function render(){
+  $('rows').replaceChildren(...records.filter(r=>r.date===today()).map(r=>{
+    const tr=document.createElement('tr');
+    [r.id,r.course,r.time,r.method].forEach(v=>tr.insertCell().textContent=v);
+    return tr;
+  }));
+}
+
+$('export').onclick=()=>{
+  const q=v=>'"'+String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';
+  const csv=[['Index','Course','Date','Time','Method'],...records.map(r=>[r.id,r.course,r.date,r.time,r.method])].map(r=>r.map(q).join(',')).join('\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  a.download='attendance.csv';a.click();
+};
+$('wipe').onclick=()=>{
+  if(confirm('Delete every registered face and attendance record?')){localStorage.clear();location.reload()}
+};
+render();start();
+</script>
+</body>
+</html>
